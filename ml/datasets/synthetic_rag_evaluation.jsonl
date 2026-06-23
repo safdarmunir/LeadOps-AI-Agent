@@ -1,0 +1,3 @@
+{"query":"What document covers approval?","relevant_chunk_ids":["approval-guide#chunk-0"],"retrieved_chunk_ids":["approval-guide#chunk-0","billing-guide#chunk-1"]}
+{"query":"Where is the opt-out policy?","relevant_chunk_ids":["compliance-guide#chunk-2"],"retrieved_chunk_ids":["billing-guide#chunk-0","compliance-guide#chunk-2"]}
+{"query":"How do follow-ups work?","relevant_chunk_ids":["workflow-guide#chunk-1"],"retrieved_chunk_ids":["workflow-guide#chunk-1"]}

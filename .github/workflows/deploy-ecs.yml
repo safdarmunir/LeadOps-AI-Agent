@@ -1,0 +1,118 @@
+name: Deploy ECS
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: [CI]
+    branches: [main]
+    types: [completed]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: leadops-production
+  cancel-in-progress: false
+
+jobs:
+  quality-gate:
+    name: Verify deployable revision
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main')
+    runs-on: ubuntu-latest
+    outputs:
+      commit_sha: ${{ steps.revision.outputs.commit_sha }}
+    env:
+      DATABASE_URL: sqlite+pysqlite://
+      JWT_SECRET_KEY: ci-test-secret-not-for-production
+      CELERY_TASK_ALWAYS_EAGER: "true"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+      - id: revision
+        run: echo "commit_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.txt
+      - run: python -m pip install --upgrade pip
+      - run: pip install -r backend/requirements-dev.txt
+      - run: cd backend && ruff check . && ruff format --check . && pytest -q
+      - run: pip install -r frontend/requirements.txt
+      - run: python -m py_compile frontend/app.py frontend/services/api.py frontend/components/ui.py
+      - run: docker compose --env-file .env.example -f docker-compose.yml config --quiet
+      - run: docker build --tag leadops-backend:deploy-check ./backend
+      - run: docker build --tag leadops-frontend:deploy-check ./frontend
+
+  deploy:
+    name: Build, publish, and deploy
+    needs: quality-gate
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      ECR_BACKEND_REPOSITORY: ${{ vars.ECR_BACKEND_REPOSITORY }}
+      ECR_FRONTEND_REPOSITORY: ${{ vars.ECR_FRONTEND_REPOSITORY }}
+      ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+      ECS_SERVICE: ${{ vars.ECS_SERVICE }}
+      ECS_TASK_DEFINITION: ${{ vars.ECS_TASK_DEFINITION }}
+      CONTAINER_NAME: ${{ vars.CONTAINER_NAME }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.quality-gate.outputs.commit_sha }}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and push images
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          IMAGE_TAG: ${{ needs.quality-gate.outputs.commit_sha }}
+        run: |
+          BACKEND_IMAGE="$REGISTRY/$ECR_BACKEND_REPOSITORY:$IMAGE_TAG"
+          FRONTEND_IMAGE="$REGISTRY/$ECR_FRONTEND_REPOSITORY:$IMAGE_TAG"
+          docker build --tag "$BACKEND_IMAGE" ./backend
+          docker build --tag "$FRONTEND_IMAGE" ./frontend
+          docker push "$BACKEND_IMAGE"
+          docker push "$FRONTEND_IMAGE"
+          docker tag "$BACKEND_IMAGE" "$REGISTRY/$ECR_BACKEND_REPOSITORY:latest"
+          docker tag "$FRONTEND_IMAGE" "$REGISTRY/$ECR_FRONTEND_REPOSITORY:latest"
+          docker push "$REGISTRY/$ECR_BACKEND_REPOSITORY:latest"
+          docker push "$REGISTRY/$ECR_FRONTEND_REPOSITORY:latest"
+      - name: Render ECS task definition
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          IMAGE_TAG: ${{ needs.quality-gate.outputs.commit_sha }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          template = Path(os.environ.get("ECS_TASK_DEFINITION") or "infra/aws/ecs-task-definition.json")
+          task = json.loads(template.read_text(encoding="utf-8"))
+          images = {
+              os.environ["CONTAINER_NAME"]: f"{os.environ['REGISTRY']}/{os.environ['ECR_BACKEND_REPOSITORY']}:{os.environ['IMAGE_TAG']}",
+              "frontend": f"{os.environ['REGISTRY']}/{os.environ['ECR_FRONTEND_REPOSITORY']}:{os.environ['IMAGE_TAG']}",
+          }
+          for container in task["containerDefinitions"]:
+              if container["name"] in images:
+                  container["image"] = images[container["name"]]
+          Path("task-definition.rendered.json").write_text(json.dumps(task), encoding="utf-8")
+          PY
+      - id: register
+        name: Register rendered task definition
+        run: |
+          TASK_ARN=$(aws ecs register-task-definition --cli-input-json file://task-definition.rendered.json --query 'taskDefinition.taskDefinitionArn' --output text)
+          echo "task_arn=$TASK_ARN" >> "$GITHUB_OUTPUT"
+      - name: Force ECS deployment and wait for stability
+        run: |
+          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --task-definition "${{ steps.register.outputs.task_arn }}" --force-new-deployment
+          aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"

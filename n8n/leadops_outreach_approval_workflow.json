@@ -1,0 +1,10 @@
+{
+  "name": "LeadOps Outreach Approval",
+  "nodes": [
+    {"name": "Approval Webhook", "type": "n8n-nodes-base.webhook", "parameters": {"path": "leadops-outreach"}},
+    {"name": "Log Payload", "type": "n8n-nodes-base.set", "parameters": {"values": {"string": [{"name": "event", "value": "={{$json.event}}"}]}}},
+    {"name": "Optional Gmail Draft", "type": "n8n-nodes-base.gmail", "disabled": true, "parameters": {"operation": "createDraft"}},
+    {"name": "Backend Status", "type": "n8n-nodes-base.httpRequest", "parameters": {"url": "={{$env.LEADOPS_BACKEND_URL}}/health"}}
+  ],
+  "connections": {"Approval Webhook": {"main": [[{"node": "Log Payload", "type": "main", "index": 0}]]}}
+}
